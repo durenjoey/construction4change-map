@@ -50,6 +50,7 @@ export function ProjectMap({ projects }: ProjectMapProps) {
   const map = useRef<mapboxgl.Map | null>(null);
   const popupRef = useRef<mapboxgl.Popup | null>(null);
   const pinnedRef = useRef(false);
+  const statsRef = useRef<HTMLDivElement>(null);
   const [mapReady, setMapReady] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "completed">("all");
@@ -447,6 +448,10 @@ export function ProjectMap({ projects }: ProjectMapProps) {
       minZoom: 1.5,
       maxZoom: 15,
       projection: "mercator",
+      // One world only. The bounds stop the map zooming out past the frame width,
+      // so wide screens never show a second copy of the U.S.
+      renderWorldCopies: false,
+      maxBounds: [[-180, -85], [180, 85]],
       attributionControl: false,
     });
 
@@ -485,6 +490,21 @@ export function ProjectMap({ projects }: ProjectMapProps) {
           maxZoom: 8,
           duration: 0,
         });
+
+        // Slide the starting view down until no pin sits under the stats box
+        // or against the top edge.
+        const box = statsRef.current?.getBoundingClientRect();
+        const frame = mapInstance.getContainer().getBoundingClientRect();
+        const clear = 34; // a cluster circle's radius plus a small gap
+        let shift = 0;
+        filteredProjects.forEach((p) => {
+          if (!p.lat || !p.lng) return;
+          const pt = mapInstance.project([p.lng, p.lat]);
+          const underBox = box && pt.x < box.right - frame.left + clear;
+          const limit = underBox ? box.bottom - frame.top + clear : clear;
+          shift = Math.max(shift, limit - pt.y);
+        });
+        if (shift > 0) mapInstance.panBy([0, -shift], { duration: 0 });
       }
 
       setMapReady(true);
@@ -577,12 +597,13 @@ export function ProjectMap({ projects }: ProjectMapProps) {
               boxShadow: "0 2px 12px rgba(0,0,0,0.1)",
               border: "1px solid #d6d6d6",
               display: "grid",
-              gridTemplateColumns: "auto auto auto auto",
+              gridTemplateColumns: "auto auto auto",
               gap: "12px",
               alignItems: "center",
               fontFamily: "var(--font-lato), Lato, sans-serif",
             }}
             className="stats-bar"
+            ref={statsRef}
           >
             <div>
               <span style={{ fontWeight: 700, fontSize: "18px", color: "#374859" }}>
@@ -604,10 +625,6 @@ export function ProjectMap({ projects }: ProjectMapProps) {
                 Active
               </span>
             </div>
-            <div
-              style={{ width: "1px", height: "20px", background: "#d6d6d6" }}
-              className="stats-divider"
-            />
             <div>
               <span style={{ fontWeight: 700, fontSize: "18px", color: "#374859" }}>
                 {countries}
