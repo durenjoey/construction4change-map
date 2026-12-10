@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import mapboxgl from "mapbox-gl";
 import "mapbox-gl/dist/mapbox-gl.css";
 import { Project } from "@/lib/types";
+import { clusterIndex, discsAt, nudgeClear } from "@/lib/clusterNudge";
 import {
   PIN_COLORS,
   buildPinnedPopupHTML,
@@ -445,9 +446,8 @@ export function ProjectMap({ projects }: ProjectMapProps) {
       style: "mapbox://styles/mapbox/light-v11",
       center: [20, 10],
       zoom: 2.2,
-      // Frames 600px and wider can zoom out until the world fills the width, so every pin fits.
-      // A phone frame is narrower than the pins' spread at any zoom, so it keeps the closer view.
-      minZoom: mapContainer.current.clientWidth >= 600 ? 0 : 1.5,
+      // The bounds below set the real floor: the world always fills the frame.
+      minZoom: 0,
       maxZoom: 15,
       projection: "mercator",
       // One world only. The bounds stop the map zooming out past the frame width,
@@ -461,6 +461,68 @@ export function ProjectMap({ projects }: ProjectMapProps) {
       new mapboxgl.NavigationControl({ showCompass: false }),
       "bottom-right"
     );
+
+    // The starting view. Frames 600px and wider fit every pin, clear of the frame edges and
+    // the stats box. A phone frame is too narrow for that, so it starts closer in and is
+    // nudged until no cluster is cut by an edge.
+    const pins = filteredProjects.flatMap((p): [number, number][] =>
+      p.lat && p.lng ? [[p.lng, p.lat]] : []
+    );
+    const clusters = clusterIndex(pins, 30, 8); // the "projects" source's cluster settings
+    let resizeWatch: ResizeObserver | undefined;
+    const fitStart = () => {
+      if (pins.length === 0) return;
+      const bounds = new mapboxgl.LngLatBounds();
+      pins.forEach((p) => bounds.extend(p));
+      const clear = 34; // a cluster circle's radius plus a small gap
+      const phone = mapInstance.getContainer().clientWidth < 600;
+      const floor = phone ? 1.5 : 0;
+      let zoomCap = 8;
+      let lastZoom: number | null = null;
+      for (let i = 0; i < 80; i++) {
+        mapInstance.fitBounds(bounds, { padding: clear + 6, maxZoom: zoomCap, duration: 0 });
+        if (mapInstance.getZoom() < floor) mapInstance.setZoom(floor);
+        const zoom = mapInstance.getZoom();
+        const box = statsRef.current?.getBoundingClientRect();
+        const frame = mapInstance.getContainer().getBoundingClientRect();
+        // Sliding the view down by s keeps every pin clear when top <= s <= bottom.
+        // edge is the same test against the top edge alone, ignoring the stats box.
+        let top = -Infinity;
+        let edge = -Infinity;
+        let bottom = Infinity;
+        pins.forEach((p) => {
+          const pt = mapInstance.project(p);
+          const underBox = box && pt.x < box.right - frame.left + clear;
+          top = Math.max(top, (underBox ? box.bottom - frame.top + clear : clear) - pt.y);
+          edge = Math.max(edge, clear - pt.y);
+          bottom = Math.min(bottom, frame.height - clear - pt.y);
+        });
+        const fits = top <= bottom;
+        // Zoom out a step and try again, until it fits or the map will not zoom out further.
+        const stuck = lastZoom !== null && zoom > lastZoom - 0.001;
+        if (!fits && !stuck && i < 79) {
+          lastZoom = zoom;
+          zoomCap = zoom - 0.05;
+          continue;
+        }
+        // When nothing fits, keep the pins inside the frame before clearing the box.
+        const slide = fits
+          ? Math.min(Math.max(0, top), bottom)
+          : edge <= bottom
+            ? bottom
+            : (edge + bottom) / 2;
+        if (slide !== 0) mapInstance.panBy([0, -slide], { duration: 0 });
+        break;
+      }
+      if (phone) {
+        // Cluster circle radius by count, plus its 2px outline. A single pin's icon stands
+        // up to 22px above its point.
+        const radius = (n: number) => (n < 2 ? 22 : (n < 5 ? 14 : n < 10 ? 18 : n < 20 ? 22 : 26) + 2);
+        nudgeClear(mapInstance, discsAt(clusters, mapInstance.getZoom(), radius), {
+          avoid: statsRef.current?.getBoundingClientRect(),
+        });
+      }
+    };
 
     mapInstance.on("load", () => {
       // Defer interaction listeners so initial fitBounds doesn't trigger them
@@ -481,49 +543,17 @@ export function ProjectMap({ projects }: ProjectMapProps) {
       setupLayers(mapInstance);
       setupInteractions(mapInstance);
 
-      // Fit the starting view to every pin, clear of the frame edges and the stats box.
-      const pins = filteredProjects.flatMap((p): [number, number][] =>
-        p.lat && p.lng ? [[p.lng, p.lat]] : []
-      );
-      if (pins.length > 0) {
-        const bounds = new mapboxgl.LngLatBounds();
-        pins.forEach((p) => bounds.extend(p));
-        const clear = 34; // a cluster circle's radius plus a small gap
-        let zoomCap = 8;
-        for (let i = 0; i < 80; i++) {
-          mapInstance.fitBounds(bounds, { padding: clear + 6, maxZoom: zoomCap, duration: 0 });
-          const zoom = mapInstance.getZoom();
-          const box = statsRef.current?.getBoundingClientRect();
-          const frame = mapInstance.getContainer().getBoundingClientRect();
-          // Sliding the view down by s keeps every pin clear when top <= s <= bottom.
-          // edge is the same test against the top edge alone, ignoring the stats box.
-          let top = -Infinity;
-          let edge = -Infinity;
-          let bottom = Infinity;
-          pins.forEach((p) => {
-            const pt = mapInstance.project(p);
-            const underBox = box && pt.x < box.right - frame.left + clear;
-            top = Math.max(top, (underBox ? box.bottom - frame.top + clear : clear) - pt.y);
-            edge = Math.max(edge, clear - pt.y);
-            bottom = Math.min(bottom, frame.height - clear - pt.y);
-          });
-          const fits = top <= bottom;
-          if (!fits) {
-            // Zoom out a step and try again, until the world fills the width.
-            zoomCap = zoom - 0.05;
-            mapInstance.fitBounds(bounds, { padding: clear + 6, maxZoom: zoomCap, duration: 0 });
-            if (mapInstance.getZoom() < zoom - 0.001) continue;
-          }
-          // When nothing fits, keep the pins inside the frame before clearing the box.
-          const slide = fits
-            ? Math.min(Math.max(0, top), bottom)
-            : edge <= bottom
-              ? bottom
-              : (edge + bottom) / 2;
-          if (slide !== 0) mapInstance.panBy([0, -slide], { duration: 0 });
-          break;
-        }
-      }
+      fitStart();
+      // Turning a phone sideways changes the frame width. Refit the way a fresh load would.
+      let lastWidth = mapInstance.getContainer().clientWidth;
+      resizeWatch = new ResizeObserver(() => {
+        const width = mapInstance.getContainer().clientWidth;
+        if (width === lastWidth) return;
+        lastWidth = width;
+        mapInstance.resize();
+        fitStart();
+      });
+      resizeWatch.observe(mapInstance.getContainer());
 
       setMapReady(true);
     });
@@ -531,6 +561,7 @@ export function ProjectMap({ projects }: ProjectMapProps) {
     map.current = mapInstance;
 
     return () => {
+      resizeWatch?.disconnect();
       if (popupRef.current) popupRef.current.remove();
       mapInstance.remove();
       map.current = null;
